@@ -26,6 +26,7 @@ static constexpr uint8_t FOC_FLAG_SET_ZERO     = 1u << 2;
 static constexpr uint8_t FOC_STATUS_ENABLED = 1u << 0;
 static constexpr uint8_t FOC_STATUS_FAULT_A = 1u << 1;
 static constexpr uint8_t FOC_STATUS_FAULT_B = 1u << 2;
+static constexpr uint8_t FOC_STATUS_OC      = 1u << 3;
 
 struct __attribute__((packed)) foc_set_target_t {
   float   target;   // rad (position) or rad/s (velocity)

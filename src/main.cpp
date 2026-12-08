@@ -30,7 +30,6 @@ TIM_HandleTypeDef htim4_;
 Commander command = Commander(Serial);
 void doMotor(char* cmd) { command.motor(&motor, cmd); }
 
-
 static volatile uint8_t g_mode = FOC_MODE_IDLE;
 static volatile float   g_target = 0.0f;
 static volatile bool    g_enabled = false;
@@ -39,6 +38,12 @@ static float g_zero_offset = 0.0f;
 
 static volatile uint32_t g_loop_us_max = 0;
 static uint32_t g_last_command_ms = 0;
+
+// INA241A4 (100 V/V, 10 mOhm) -> 1.0 V/A
+#define OC_TRIP_A  1.8f
+static float g_ia = 0.0f;
+static float g_ib = 0.0f;
+static bool  g_oc_fault = false;
 
 HardwareTimer* focTimer = nullptr;
 
@@ -49,10 +54,9 @@ static void focLoopISR() {
   motor.move();
 
   // Stand-still: at a zero velocity target, once the filtered velocity is
-  // small, stop integrating and apply zero voltage.  Without this the 14-bit
-  // velocity noise winds the I term up and the shaft slowly creeps.
+  // small, stop integrating and apply zero voltage.
   if (g_enabled && g_mode == FOC_MODE_VELOCITY && fabsf(g_target) < 0.02f) {
-    motor.LPF_velocity.Tf = 0.05f;   // slower filter while parked
+    motor.LPF_velocity.Tf = 0.05f;
     if (fabsf(motor.shaft_velocity) < 0.12f) {
       motor.PID_velocity.reset();
       motor.current_sp = 0.0f;
@@ -81,6 +85,7 @@ static void applySetTarget(const foc_set_target_t& t) {
   if (t.flags & FOC_FLAG_CLEAR_FAULTS) {
     if (g_enabled) { motor.disable(); g_enabled = false; }
     g_mode = FOC_MODE_IDLE;
+    g_oc_fault = false;
   }
 
   if (t.mode == FOC_MODE_VELOCITY || t.mode == FOC_MODE_POSITION) {
@@ -94,8 +99,6 @@ static void applySetTarget(const foc_set_target_t& t) {
       if (t.mode == FOC_MODE_POSITION) {
         motor.updateVelocityLimit(_constrain(lim, 1.0f, 60.0f));
       } else if (lim <= 3.0f) {
-        // only accept a plausible current limit; a velocity limit sent in
-        // velocity mode (e.g. 3000) must NOT become a 30 A current limit.
         motor.updateCurrentLimit(_constrain(lim, 0.1f, 2.0f));
       }
     }
@@ -106,7 +109,7 @@ static void applySetTarget(const foc_set_target_t& t) {
     // motor at the command rate.
     const bool want = (t.flags & FOC_FLAG_ENABLE) != 0;
     if (want && !g_enabled) {
-      motor.LPF_velocity  = motor.LPF_velocity.Tf;   // drop stale filter state
+      motor.LPF_velocity  = motor.LPF_velocity.Tf;
       motor.LPF_current_q = motor.LPF_current_q.Tf;
       motor.enable();
       g_enabled = true;
@@ -160,7 +163,8 @@ static void sendFeedback() {
   status.mode = g_mode;
   status.flags = (g_enabled ? FOC_STATUS_ENABLED : 0)
                | (digitalRead(A_FAULT_PIN) ? 0 : FOC_STATUS_FAULT_A)
-               | (digitalRead(B_FAULT_PIN) ? 0 : FOC_STATUS_FAULT_B);
+               | (digitalRead(B_FAULT_PIN) ? 0 : FOC_STATUS_FAULT_B)
+               | (g_oc_fault ? FOC_STATUS_OC : 0);
   status.loop_us = min<uint32_t>((uint32_t)g_loop_us_max, 65535u);
   status.voltage_q = motor.voltage.q;
   g_loop_us_max = 0;
@@ -169,6 +173,17 @@ static void sendFeedback() {
   sendFrame(FOC_CMD_STATUS, &status, sizeof(status));
 }
 
+// INA241A4 (100 V/V, 10 mOhm) -> 1.0 V/A.  Change 1.0f to 2.0f for the A3.
+static void readCurrentSense() {
+  static uint32_t next = 0;
+  if ((int32_t)(millis() - next) < 0) return;
+  next += 10;  // 100 Hz
+  g_ia = ((float)analogRead(A_SNS_PIN) * 3.3f / 4095.0f - 1.65f) * 1.0f;
+  g_ib = ((float)analogRead(B_SNS_PIN) * 3.3f / 4095.0f - 1.65f) * 1.0f;
+  if (fabsf(g_ia) > OC_TRIP_A || fabsf(g_ib) > OC_TRIP_A) g_oc_fault = true;
+}
+
+// AS5047P ABI -> TIM4 CH1/CH2 (PA11/PA12, AF10), hardware x4 quadrature.
 static void initABZ() {
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_TIM4_CLK_ENABLE();
@@ -221,13 +236,11 @@ void setup() {
   motor.axis_inductance.q = 2.4 / 1000;
   motor.KV_rating = 38;
 
-  // Tuned on the bench: 0 -> 2*PI rad/s step, ABZ velocity feedback.
-  // 0 rad/s stays quiet (deadband), 2*PI follows within ~5 % with no surge.
   motor.LPF_velocity = 0.01;
   motor.PID_velocity.P = 0.1;
   motor.PID_velocity.I = 2.0;
   motor.PID_velocity.D = 0.;
-  motor.PID_velocity.output_ramp = 20.0;  // A/s, avoids current steps
+  motor.PID_velocity.output_ramp = 20.0;
 
   motor.voltage_sensor_align = 2.0;
 
@@ -240,7 +253,7 @@ void setup() {
   motor.init();
 
   sensor_calibrated = new FixedCalibratedSensor(sensor, CAL_LUT_LEN, node_cfg.calibrationLut);
-  sensor_calibrated->voltage_calibration = 2.0;  // was 5 V (3.8 A into 1.3 ohm)
+  sensor_calibrated->voltage_calibration = 2.0;
   if (!node_cfg.calibrationLut) {
     sensor_calibrated->calibrate(motor, 60);
   }
@@ -248,12 +261,14 @@ void setup() {
 
   motor.initFOC();
 
-  // Stay disabled until the host sends FOC_FLAG_ENABLE.  motor.initFOC()
-  // leaves the driver awake; disable it so the motor is safe at boot.
+  // Stay disabled until the host sends FOC_FLAG_ENABLE.
   motor.disable();
 
   pinMode(A_FAULT_PIN, INPUT_PULLUP);
   pinMode(B_FAULT_PIN, INPUT_PULLUP);
+  pinMode(A_SNS_PIN, INPUT);
+  pinMode(B_SNS_PIN, INPUT);
+  analogReadResolution(12);
 
   ACANFD_STM32_Settings settings(CAN_BITRATE, DataBitRateFactor::x1);
   settings.mNonMatchingStandardFrameReception = ACANFD_STM32_FilterAction::REJECT;
@@ -283,7 +298,29 @@ void loop() {
   command.run();
   // motor.monitor();
   handleCan();
+  readCurrentSense();
+
+  // Self-test profile: 0 rad/s for 5 s, then 2*PI rad/s for 5 s, repeat.
+  static uint32_t next_ms = 0;
+  static bool     park    = true;
+  if ((int32_t)(millis() - next_ms) >= 0) {
+    next_ms += 5000;
+    if (g_mode != FOC_MODE_VELOCITY) {
+      motor.controller = MotionControlType::velocity;
+      g_mode = FOC_MODE_VELOCITY;
+    }
+    if (!g_enabled) {
+      motor.LPF_velocity  = motor.LPF_velocity.Tf;
+      motor.LPF_current_q = motor.LPF_current_q.Tf;
+      motor.enable();
+      g_enabled = true;
+    }
+    g_target = park ? 0.0f : (float)(2.0 * PI);
+    park = !park;
+  }
+
   sendFeedback();
+
   if ((int32_t)(millis() - next_dbg) >= 0) {
     next_dbg += 500;
     // Serial.print(motor.shaft_angle, 4); Serial.print('\t');
