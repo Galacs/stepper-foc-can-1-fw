@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <stm32g4xx_hal.h>
 #include <SimpleFOC.h>
 #include <encoders/calibrated/CalibratedSensor.h>
 #include <ACANFD_STM32.h>
@@ -6,6 +7,7 @@
 #include "config.h"
 #include "pins.h"
 #include "can_protocol.h"
+#include "fixed_sensor.h"
 
 #include <ACANFD_STM32.h>
 #include <ACANFD_STM32_CANMessage.h>
@@ -21,11 +23,13 @@ StepperMotor motor = StepperMotor(50);
 StepperDriver4PWM driver = StepperDriver4PWM(A_IN1_PIN, A_IN2_PIN, B_IN1_PIN, B_IN2_PIN, A_SLEEP_PIN, B_SLEEP_PIN);
 MagneticSensorSPI sensor = MagneticSensorSPI(AS5047_SPI, SPI_CS_PIN);
 foc_node_cfg node_cfg;
-CalibratedSensor* sensor_calibrated = nullptr;
+FixedCalibratedSensor* sensor_calibrated = nullptr;
 SPIClass SPI_3(SPI_MOSI_PIN, SPI_MISO_PIN, SPI_CLK_PIN);
+TIM_HandleTypeDef htim4_;
 
 Commander command = Commander(Serial);
 void doMotor(char* cmd) { command.motor(&motor, cmd); }
+
 
 static volatile uint8_t g_mode = FOC_MODE_IDLE;
 static volatile float   g_target = 0.0f;
@@ -43,6 +47,20 @@ static void focLoopISR() {
   motor.target = g_enabled ? g_target : 0.0f;
   motor.loopFOC();
   motor.move();
+
+  // Stand-still: at a zero velocity target, once the filtered velocity is
+  // small, stop integrating and apply zero voltage.  Without this the 14-bit
+  // velocity noise winds the I term up and the shaft slowly creeps.
+  if (g_enabled && g_mode == FOC_MODE_VELOCITY && fabsf(g_target) < 0.02f) {
+    motor.LPF_velocity.Tf = 0.05f;   // slower filter while parked
+    if (fabsf(motor.shaft_velocity) < 0.12f) {
+      motor.PID_velocity.reset();
+      motor.current_sp = 0.0f;
+    }
+  } else {
+    motor.LPF_velocity.Tf = 0.01f;
+  }
+
   const uint32_t dt = micros() - t0;
   if (dt > g_loop_us_max) g_loop_us_max = dt;
 }
@@ -61,9 +79,8 @@ static void applySetTarget(const foc_set_target_t& t) {
   if (t.flags & FOC_FLAG_SET_ZERO) g_zero_offset = motor.shaft_angle;
 
   if (t.flags & FOC_FLAG_CLEAR_FAULTS) {
-    g_enabled = false;
+    if (g_enabled) { motor.disable(); g_enabled = false; }
     g_mode = FOC_MODE_IDLE;
-    motor.disable();
   }
 
   if (t.mode == FOC_MODE_VELOCITY || t.mode == FOC_MODE_POSITION) {
@@ -73,18 +90,34 @@ static void applySetTarget(const foc_set_target_t& t) {
       g_mode = t.mode;
     }
     if (t.limit > 0) {
-      if (t.mode == FOC_MODE_POSITION) motor.updateVelocityLimit(t.limit * 0.01f);
-      else                             motor.updateCurrentLimit(t.limit * 0.01f);
+      const float lim = t.limit * 0.01f;
+      if (t.mode == FOC_MODE_POSITION) {
+        motor.updateVelocityLimit(_constrain(lim, 1.0f, 60.0f));
+      } else if (lim <= 3.0f) {
+        // only accept a plausible current limit; a velocity limit sent in
+        // velocity mode (e.g. 3000) must NOT become a 30 A current limit.
+        motor.updateCurrentLimit(_constrain(lim, 0.1f, 2.0f));
+      }
     }
     g_target = (t.mode == FOC_MODE_POSITION) ? (t.target + g_zero_offset) : t.target;
 
-    if (t.flags & FOC_FLAG_ENABLE) { motor.enable();  g_enabled = true; }
-    else                           { motor.disable(); g_enabled = false; }
+    // Enable/disable only on an edge: motor.enable() resets the PIDs and
+    // forces PWM to zero, so calling it on every set-point frame kicks the
+    // motor at the command rate.
+    const bool want = (t.flags & FOC_FLAG_ENABLE) != 0;
+    if (want && !g_enabled) {
+      motor.LPF_velocity  = motor.LPF_velocity.Tf;   // drop stale filter state
+      motor.LPF_current_q = motor.LPF_current_q.Tf;
+      motor.enable();
+      g_enabled = true;
+    } else if (!want && g_enabled) {
+      motor.disable();
+      g_enabled = false;
+    }
   } else {
     g_mode = FOC_MODE_IDLE;
     g_target = 0.0f;
-    g_enabled = false;
-    motor.disable();
+    if (g_enabled) { motor.disable(); g_enabled = false; }
   }
   g_last_command_ms = millis();
 }
@@ -136,6 +169,29 @@ static void sendFeedback() {
   sendFrame(FOC_CMD_STATUS, &status, sizeof(status));
 }
 
+static void initABZ() {
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_TIM4_CLK_ENABLE();
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = GPIO_PIN_11 | GPIO_PIN_12;
+  gpio.Mode = GPIO_MODE_AF_PP;
+  gpio.Pull = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+  gpio.Alternate = GPIO_AF10_TIM4;
+  HAL_GPIO_Init(GPIOA, &gpio);
+  TIM_Encoder_InitTypeDef enc = {0};
+  enc.EncoderMode = TIM_ENCODERMODE_TI12;
+  enc.IC1Polarity = TIM_ICPOLARITY_RISING; enc.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+  enc.IC1Prescaler = TIM_ICPSC_DIV1; enc.IC1Filter = 0;
+  enc.IC2Polarity = TIM_ICPOLARITY_RISING; enc.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+  enc.IC2Prescaler = TIM_ICPSC_DIV1; enc.IC2Filter = 0;
+  htim4_.Instance = TIM4;
+  htim4_.Init.Prescaler = 0; htim4_.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim4_.Init.Period = 0xFFFF; htim4_.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim4_.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Encoder_Init(&htim4_, &enc) == HAL_OK) HAL_TIM_Encoder_Start(&htim4_, TIM_CHANNEL_ALL);
+}
+
 void setup() {
   Serial.begin(115200);
   SimpleFOCDebug::enable();
@@ -147,6 +203,7 @@ void setup() {
 
   sensor.min_elapsed_time = 0.0003;
   sensor.init(&SPI_3);
+  initABZ();
 
   motor.linkSensor(&sensor);
 
@@ -158,15 +215,21 @@ void setup() {
   motor.torque_controller = TorqueControlType::estimated_current;
   motor.target = 0;
 
-  motor.phase_resistance = 2.3;
-  motor.axis_inductance.d = 3.3 / 1000;
-  motor.axis_inductance.q = 3.1 / 1000;
+  // 17HE19-2004S datasheet: 1.30 ohm, 2.40 mH, 2.0 A/phase
+  motor.phase_resistance = 1.3;
+  motor.axis_inductance.d = 2.4 / 1000;
+  motor.axis_inductance.q = 2.4 / 1000;
   motor.KV_rating = 38;
 
-  motor.LPF_velocity = 0.08;
-  motor.PID_velocity.P = 2.2;
-  motor.PID_velocity.I = 90;
+  // Tuned on the bench: 0 -> 2*PI rad/s step, ABZ velocity feedback.
+  // 0 rad/s stays quiet (deadband), 2*PI follows within ~5 % with no surge.
+  motor.LPF_velocity = 0.01;
+  motor.PID_velocity.P = 0.1;
+  motor.PID_velocity.I = 2.0;
   motor.PID_velocity.D = 0.;
+  motor.PID_velocity.output_ramp = 20.0;  // A/s, avoids current steps
+
+  motor.voltage_sensor_align = 2.0;
 
   motor.updateVelocityLimit(30);
   motor.updateCurrentLimit(1.5);
@@ -176,15 +239,18 @@ void setup() {
 
   motor.init();
 
-  // sensor_calibrated = new CalibratedSensor(sensor);
-  sensor_calibrated = new CalibratedSensor(sensor, CAL_LUT_LEN, node_cfg.calibrationLut);
-  sensor_calibrated->voltage_calibration = 5;
+  sensor_calibrated = new FixedCalibratedSensor(sensor, CAL_LUT_LEN, node_cfg.calibrationLut);
+  sensor_calibrated->voltage_calibration = 2.0;  // was 5 V (3.8 A into 1.3 ohm)
   if (!node_cfg.calibrationLut) {
     sensor_calibrated->calibrate(motor, 60);
   }
   motor.linkSensor(sensor_calibrated);
 
   motor.initFOC();
+
+  // Stay disabled until the host sends FOC_FLAG_ENABLE.  motor.initFOC()
+  // leaves the driver awake; disable it so the motor is safe at boot.
+  motor.disable();
 
   pinMode(A_FAULT_PIN, INPUT_PULLUP);
   pinMode(B_FAULT_PIN, INPUT_PULLUP);
@@ -193,7 +259,7 @@ void setup() {
   settings.mNonMatchingStandardFrameReception = ACANFD_STM32_FilterAction::REJECT;
   ACANFD_STM32_StandardFilters filters;
   filters.addClassic(foc_can_id(node_cfg.motor_id, FOC_CMD_SET_TARGET),
-                    0x7FF, ACANFD_STM32_FilterAction::FIFO0);
+                     0x7FF, ACANFD_STM32_FilterAction::FIFO0);
   const uint32_t err = fdcan2.beginFD(settings, filters);
   if (err != 0) { Serial.print("FDCAN init failed: 0x"); Serial.println(err, HEX); }
 
