@@ -267,6 +267,7 @@ void setup() {
   pinMode(A_FAULT_PIN, INPUT_PULLUP);
   pinMode(B_FAULT_PIN, INPUT_PULLUP);
   pinMode(A_SNS_PIN, INPUT);
+  pinMode(BTN_1_PIN, INPUT_PULLUP);
   pinMode(B_SNS_PIN, INPUT);
   analogReadResolution(12);
 
@@ -300,11 +301,18 @@ void loop() {
   handleCan();
   readCurrentSense();
 
-  // Self-test profile: 0 rad/s for 5 s, then 2*PI rad/s for 5 s, repeat.
-  static uint32_t next_ms = 0;
-  static bool     park    = true;
-  if ((int32_t)(millis() - next_ms) >= 0) {
-    next_ms += 5000;
+  // BTN1 (PB0, active low): 5 s +2*PI rad/s, then 5 s -2*PI rad/s, then stop.
+  static bool     btn_prev   = false;
+  static bool     seq_active = false;
+  static uint32_t seq_t0     = 0;
+  const bool btn = (digitalRead(BTN_1_PIN) == LOW);
+  if (btn && !btn_prev) {
+    seq_t0 = millis();
+    seq_active = true;
+  }
+  btn_prev = btn;
+
+  if (seq_active) {
     if (g_mode != FOC_MODE_VELOCITY) {
       motor.controller = MotionControlType::velocity;
       g_mode = FOC_MODE_VELOCITY;
@@ -315,8 +323,17 @@ void loop() {
       motor.enable();
       g_enabled = true;
     }
-    g_target = park ? 0.0f : (float)(2.0 * PI);
-    park = !park;
+    const uint32_t elapsed = millis() - seq_t0;
+    if (elapsed < 5000) {
+      g_target = (float)(2.0 * PI);
+    } else if (elapsed < 10000) {
+      g_target = -(float)(2.0 * PI);
+    } else {
+      g_target = 0.0f;
+      motor.disable();
+      g_enabled = false;
+      seq_active = false;
+    }
   }
 
   sendFeedback();
